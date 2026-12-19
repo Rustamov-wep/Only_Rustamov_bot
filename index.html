@@ -1,0 +1,293 @@
+import os
+import sqlite3
+from flask import Flask, request, abort
+import telebot
+from telebot import types
+
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "9082604636"))
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", os.environ.get("RENDER_EXTERNAL_URL", "")).rstrip("/")
+if not WEBHOOK_URL:
+    raise RuntimeError("Set WEBHOOK_URL or deploy on Render so RENDER_EXTERNAL_URL is available.")
+WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+DB_PATH = os.environ.get("DB_PATH", "bot.db")
+
+bot = telebot.TeleBot(TOKEN, threaded=False)
+app = Flask(__name__)
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            approved INTEGER DEFAULT 0,
+            referred_by INTEGER,
+            referral_points INTEGER DEFAULT 0
+        )
+    """)
+    conn.commit()
+    return conn
+
+def save_user(user, referrer=None):
+    conn = db()
+    conn.execute(
+        """INSERT OR IGNORE INTO users
+           (user_id, username, first_name, approved, referred_by, referral_points)
+           VALUES (?, ?, ?, ?, ?, 0)""",
+        (user.id, user.username or "", user.first_name or "",
+         1 if user.id == ADMIN_ID else 0, referrer)
+    )
+    conn.execute(
+        "UPDATE users SET username=?, first_name=? WHERE user_id=?",
+        (user.username or "", user.first_name or "", user.id)
+    )
+    conn.commit()
+    conn.close()
+
+def is_approved(user_id):
+    if user_id == ADMIN_ID:
+        return True
+    conn = db()
+    row = conn.execute("SELECT approved FROM users WHERE user_id=?", (user_id,)).fetchone()
+    conn.close()
+    return bool(row and row[0])
+
+def user_menu():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row("🔗 Mening taklif havolam", "🏆 Reyting")
+    kb.row("📊 Mening natijam", "ℹ️ Yordam")
+    return kb
+
+def admin_menu():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row("👥 Foydalanuvchilar", "🏆 Top taklifchilar")
+    kb.row("📊 Statistika", "ℹ️ Yordam")
+    return kb
+
+def referral_count(user_id):
+    conn = db()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM users WHERE referred_by=? AND approved=1",
+        (user_id,)
+    ).fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+@bot.message_handler(commands=["start"])
+def start(message):
+    referrer = None
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1].startswith("ref_"):
+        try:
+            candidate = int(parts[1][4:])
+            if candidate != message.from_user.id:
+                referrer = candidate
+        except ValueError:
+            pass
+
+    save_user(message.from_user, referrer)
+
+    if message.from_user.id == ADMIN_ID:
+        bot.reply_to(message, "Assalomu alaykum, bosh admin! 👑", reply_markup=admin_menu())
+    elif is_approved(message.from_user.id):
+        bot.reply_to(message, "Xush kelibsiz! Menyudan bo‘lim tanlang.", reply_markup=user_menu())
+    else:
+        bot.reply_to(message, "So‘rovingiz adminga yuborildi. Admin tasdiqlashini kuting. 🔐")
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                f"Yangi kirish so‘rovi:\nID: {message.from_user.id}\n"
+                f"Username: @{message.from_user.username or 'yo‘q'}\n"
+                f"Tasdiqlash: /approve {message.from_user.id}"
+            )
+        except Exception:
+            pass
+
+@bot.message_handler(commands=["approve"])
+def approve(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Foydalanish: /approve USER_ID")
+        return
+
+    uid = int(parts[1])
+    conn = db()
+    row = conn.execute(
+        "SELECT approved, referred_by FROM users WHERE user_id=?", (uid,)
+    ).fetchone()
+
+    if row is None:
+        conn.execute(
+            "INSERT INTO users(user_id, approved, referral_points) VALUES(?,1,0)",
+            (uid,)
+        )
+    elif row[0] == 0:
+        conn.execute("UPDATE users SET approved=1 WHERE user_id=?", (uid,))
+        referrer = row[1]
+        if referrer:
+            conn.execute(
+                "UPDATE users SET referral_points=referral_points+1 WHERE user_id=?",
+                (referrer,)
+            )
+
+    conn.commit()
+    conn.close()
+    bot.reply_to(message, f"✅ {uid} tasdiqlandi. Taklif balli faqat yangi foydalanuvchi tasdiqlanganda qo‘shiladi.")
+
+@bot.message_handler(commands=["deny"])
+def deny(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Foydalanish: /deny USER_ID")
+        return
+    uid = int(parts[1])
+    conn = db()
+    conn.execute("UPDATE users SET approved=0 WHERE user_id=?", (uid,))
+    conn.commit()
+    conn.close()
+    bot.reply_to(message, f"⛔ {uid} ruxsati bekor qilindi.")
+
+@bot.message_handler(commands=["stats"])
+def stats(message):
+    if not is_approved(message.from_user.id):
+        bot.reply_to(message, "Bu bo‘lim uchun admin ruxsati kerak.")
+        return
+    conn = db()
+    total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    approved = conn.execute("SELECT COUNT(*) FROM users WHERE approved=1").fetchone()[0]
+    pending = total - approved
+    points = conn.execute("SELECT COALESCE(SUM(referral_points),0) FROM users").fetchone()[0]
+    conn.close()
+    bot.reply_to(
+        message,
+        f"📊 Bot statistikasi\nJami: {total}\nTasdiqlangan: {approved}\n"
+        f"Kutilmoqda: {pending}\nTasdiqlangan takliflar: {points}"
+    )
+
+@bot.message_handler(commands=["top"])
+def top(message):
+    if not is_approved(message.from_user.id):
+        bot.reply_to(message, "Bu bo‘lim uchun admin ruxsati kerak.")
+        return
+    conn = db()
+    rows = conn.execute(
+        """SELECT username, first_name, referral_points FROM users
+           WHERE approved=1 AND referral_points>0
+           ORDER BY referral_points DESC LIMIT 10"""
+    ).fetchall()
+    conn.close()
+    if not rows:
+        bot.reply_to(message, "Hozircha reytingda foydalanuvchi yo‘q.")
+        return
+    lines = ["🏆 Eng faol taklifchilar:"]
+    for i, (username, first_name, points) in enumerate(rows, 1):
+        label = f"@{username}" if username else (first_name or "Foydalanuvchi")
+        lines.append(f"{i}. {label} — {points} ta tasdiqlangan taklif")
+    bot.reply_to(message, "\n".join(lines))
+
+@bot.message_handler(func=lambda m: True)
+def menu(message):
+    uid = message.from_user.id
+    if not is_approved(uid):
+        bot.reply_to(message, "Botdan foydalanish uchun admin ruxsati kerak. 🔐")
+        return
+
+    text = (message.text or "").strip()
+
+    if text == "🔗 Mening taklif havolam":
+        me = bot.get_me()
+        link = f"https://t.me/{me.username}?start=ref_{uid}"
+        bot.reply_to(
+            message,
+            "Do‘stlaringizga ixtiyoriy yuborishingiz mumkin:\n"
+            f"{link}\n\nBall faqat taklif qilingan yangi foydalanuvchi botga kirib, "
+            "admin tomonidan tasdiqlangandan keyin beriladi. Bu kanal obunasini anglatmaydi."
+        )
+
+    elif text == "🏆 Reyting":
+        top(message)
+
+    elif text == "📊 Mening natijam":
+        count = referral_count(uid)
+        conn = db()
+        row = conn.execute(
+            "SELECT referral_points FROM users WHERE user_id=?", (uid,)
+        ).fetchone()
+        conn.close()
+        points = row[0] if row else 0
+        bot.reply_to(
+            message,
+            f"📊 Sizning natijangiz:\nTasdiqlangan takliflar: {count}\nBall: {points}"
+        )
+
+    elif text == "👥 Foydalanuvchilar" and uid == ADMIN_ID:
+        conn = db()
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        approved = conn.execute("SELECT COUNT(*) FROM users WHERE approved=1").fetchone()[0]
+        pending = total - approved
+        conn.close()
+        bot.reply_to(message, f"👥 Jami: {total}\n✅ Tasdiqlangan: {approved}\n⏳ Kutilmoqda: {pending}")
+
+    elif text == "🏆 Top taklifchilar" and uid == ADMIN_ID:
+        top(message)
+
+    elif text == "📊 Statistika":
+        stats(message)
+
+    elif text == "ℹ️ Yordam":
+        bot.reply_to(
+            message,
+            "Buyruqlar:\n/start — boshlash\n/stats — statistika\n/top — taklifchilar reytingi\n"
+            "Admin: /approve ID yoki /deny ID\n\nTaklif havolasi faqat botga yangi kirganlarni sanaydi; "
+            "kanal obunasi yoki post ko‘rishlarini avtomatik oshirmaydi."
+        )
+    else:
+        bot.reply_to(
+            message, "Menyudan bo‘lim tanlang.",
+            reply_markup=admin_menu() if uid == ADMIN_ID else user_menu()
+        )
+
+@app.get("/")
+def health():
+    return "Only_Rustamov_bot is running", 200
+
+@app.post("/webhook/" + WEBHOOK_SECRET)
+def webhook():
+    if request.headers.get("content-type", "").startswith("application/json"):
+        update = telebot.types.Update.de_json(request.get_data().decode("utf-8"))
+        bot.process_new_updates([update])
+        return "ok", 200
+    abort(403)
+
+# Gunicorn imports this module, so configure the webhook at import/startup time.
+bot.set_webhook(url=f"{WEBHOOK_URL}/webhook/{WEBHOOK_SECRET}")
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
+# Only_Rustamov_bot — Render setup
+
+## Render settings
+- Runtime: Python 3
+- Branch: main
+- Root Directory: blank
+- Build Command: `pip install -r requirements.txt`
+- Start Command: `gunicorn main:app`
+
+## Environment variables
+Add these three:
+- `BOT_TOKEN`: your BotFather token (keep secret)
+- `ADMIN_ID`: `9082604636`
+- `WEBHOOK_SECRET`: a long random value (use Render's Generate button)
+
+Render supplies `RENDER_EXTERNAL_URL` automatically; the app uses it as the webhook URL. You do not need to enter WEBHOOK_URL manually.
+
+Features: admin approval, voluntary referral tracking, leaderboard and basic stats. It does not generate fake subscribers, views, or reactions.
+Flask==3.1.1
+pyTelegramBotAPI==4.28.0
+gunicorn==23.0.0
